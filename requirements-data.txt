@@ -4,3 +4,6 @@ datasets
 transformers
 huggingface_hub
 tqdm
+
+# Reading resumable FineWeb-Edu source files on CPU.
+pyarrow

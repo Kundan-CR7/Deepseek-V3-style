@@ -22,6 +22,8 @@ kaggle.json
 
 # Prepared data, tokenizer copies, and training outputs
 /data/tinystories_gpt2/
+/data/fineweb_edu_gpt2_5b/
+/fineweb_edu_gpt2_5b/
 /runs/
 *.bin
 *.pt

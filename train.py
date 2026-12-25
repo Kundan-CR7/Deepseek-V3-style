@@ -13,6 +13,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 
 from config.config import Config
+from config.pretrain_config import PretrainConfig
 from data.token_dataset import TokenDataset
 from model.deepseek_model import DeepSeekModel
 from model.language_model_loss import LanguageModelLoss
@@ -85,7 +86,24 @@ def atomic_save(state, path):
     temporary_path.replace(path)
 
 
-def train(config, resume=None, stop_after=None):
+def session_limit_reached(deadline, device):
+    """All ranks stop together if ANY rank reaches the session deadline."""
+    stop = torch.tensor(int(time.monotonic() >= deadline), device=device)
+    if dist.is_initialized():
+        dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+    return bool(stop.item())
+
+
+def train(config, resume=None, stop_after=None, session_hours=None, save_margin_minutes=20.0):
+    session_started = time.monotonic()
+    deadline = None
+    if session_hours is not None:
+        if not math.isfinite(session_hours) or not math.isfinite(save_margin_minutes):
+            raise ValueError("Session hours and save margin must be finite.")
+        if session_hours <= 0 or not 0 <= save_margin_minutes < session_hours * 60:
+            raise ValueError("Require positive session hours and a smaller nonnegative save margin.")
+        # Budget includes model/data setup. Reserve time for the final save.
+        deadline = session_started + session_hours * 3600 - save_margin_minutes * 60
     # torchrun supplies these process numbers. One process controls one GPU.
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -124,6 +142,15 @@ def train(config, resume=None, stop_after=None):
         output_dir = Path(config.output_dir)
         data_dir = Path(config.data_dir)
         data_metadata = json.loads((data_dir / "metadata.json").read_text())
+        if hasattr(config, "training_token_budget"):
+            expected_data = {
+                "dataset_name": config.dataset_name,
+                "dataset_config": config.dataset_config,
+                "train_tokens": config.train_token_limit,
+                "validation_tokens": config.validation_token_limit,
+            }
+            if any(data_metadata.get(key) != value for key, value in expected_data.items()):
+                raise ValueError("Pretraining requires the completed FineWeb-Edu token files for this budget.")
         if resume is None and (output_dir / "latest.pt").exists():
             raise FileExistsError("Use --resume for this run, or choose a new output_dir.")
 
@@ -222,6 +249,52 @@ def train(config, resume=None, stop_after=None):
             print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}; "
                   f"processes: {world_size}; fixed validation examples: {validation_count}", flush=True)
 
+        tokens_per_update = (
+            world_size * config.batch_size * config.gradient_accumulation_steps * config.max_seq_len
+        )
+        metrics_path = output_dir / "metrics.jsonl"
+        if rank == 0 and resume is not None:
+            # Carry the previous history and best weights into this session's
+            # output, even if validation does not improve during this session.
+            for name in ("metrics.jsonl", "best_model.pt"):
+                previous_file = Path(resume).parent / name
+                current_file = output_dir / name
+                if previous_file.is_file() and not current_file.exists():
+                    shutil.copy2(previous_file, current_file)
+
+        def write_metrics(record):
+            if rank == 0:
+                with metrics_path.open("a", encoding="utf-8") as file:
+                    file.write(json.dumps(record, allow_nan=False) + "\n")
+
+        def save_checkpoint(save_best=False, validation_loss=None):
+            # Periodic saves and timed stops preserve exactly the same state.
+            random_state = {"cpu": torch.get_rng_state(), "cuda": None}
+            if device.type == "cuda":
+                random_state["cuda"] = torch.cuda.get_rng_state(device)
+            random_states = [None] * world_size
+            if world_size > 1:
+                dist.all_gather_object(random_states, random_state)
+            else:
+                random_states[0] = random_state
+            if rank == 0:
+                atomic_save({
+                    "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                    "scaler": scaler.state_dict(), "config": vars(config),
+                    "data_metadata": data_metadata, "step": step, "epoch": epoch,
+                    "batches_seen": batches_seen, "skipped_updates": skipped_updates,
+                    "best_validation_loss": best_validation_loss, "random_states": random_states,
+                    "tokens_trained": step * tokens_per_update,
+                }, output_dir / "latest.pt")
+                if save_best:
+                    atomic_save({
+                        "model": model.state_dict(), "model_arguments": config.model_arguments(),
+                        "step": step, "validation_loss": validation_loss,
+                    }, output_dir / "best_model.pt")
+            if world_size > 1:
+                dist.barrier(device_ids=[local_rank] if device.type == "cuda" else None)
+
+        stopped_for_time = False
         run_until = min(config.max_steps, stop_after or config.max_steps)
         training_model.train()
         if device.type == "cuda":
@@ -229,6 +302,10 @@ def train(config, resume=None, stop_after=None):
         last_log_time, last_log_step = time.perf_counter(), step
         consecutive_skips = 0
         while step < run_until:
+            # Check at an update boundary; never abandon accumulated gradients.
+            if deadline is not None and session_limit_reached(deadline, device):
+                stopped_for_time = True
+                break
             optimizer.zero_grad(set_to_none=True)
             learning_rate = learning_rate_for_update(config, step + 1)
             for group in optimizer.param_groups:
@@ -311,6 +388,7 @@ def train(config, resume=None, stop_after=None):
                     world_size * config.batch_size * config.gradient_accumulation_steps * config.max_seq_len
                 ) / max(elapsed, 1e-9)
                 memory_message = ""
+                peak_reserved_gib = None
                 if device.type == "cuda":
                     # Largest PyTorch-reserved peak among the GPUs in this run.
                     peak_memory = torch.tensor(
@@ -318,47 +396,49 @@ def train(config, resume=None, stop_after=None):
                     )
                     if world_size > 1:
                         dist.all_reduce(peak_memory, op=dist.ReduceOp.MAX)
-                    memory_message = f" peak_reserved_gib={peak_memory.item():.2f}"
+                    peak_reserved_gib = peak_memory.item()
+                    memory_message = f" peak_reserved_gib={peak_reserved_gib:.2f}"
                 if rank == 0:
-                    print(f"step={step} epoch={epoch} lm={lm_value:.4f} "
+                    print(f"step={step} epoch={epoch} tokens={step * tokens_per_update} lm={lm_value:.4f} "
                           f"balance={balance_value:.6f} lr={learning_rate:.3g} "
                           f"grad_norm={gradient_norm.item():.3f} tokens/s={tokens_per_second:.0f}"
                           f"{memory_message}", flush=True)
+                write_metrics({
+                    "event": "train", "step": step, "epoch": epoch,
+                    "tokens_trained": step * tokens_per_update,
+                    "lm": lm_value, "balance": balance_value, "lr": learning_rate,
+                    "grad_norm_before_clip": gradient_norm.item(),
+                    "tokens_per_second": tokens_per_second,
+                    "peak_reserved_gib": peak_reserved_gib,
+                    # Global counts per MoE layer, for this successful update.
+                    "expert_counts": expert_counts.cpu().tolist() if rank == 0 else [],
+                })
                 last_log_time, last_log_step = time.perf_counter(), step
 
             improved = False
+            validation_loss = None
             if step % config.eval_every == 0 or step == run_until:
                 # Use the unwrapped model: ranks may have different val batch counts.
                 validation_loss = evaluate(model, validation_loader, lm_loss_function, device, use_fp16)
                 improved = validation_loss < best_validation_loss
                 best_validation_loss = min(best_validation_loss, validation_loss)
+                write_metrics({"event": "validation", "step": step,
+                               "tokens_trained": step * tokens_per_update,
+                               "lm": validation_loss})
                 if rank == 0:
                     print(f"validation step={step} lm={validation_loss:.4f}", flush=True)
 
             if step % config.save_every == 0 or step == run_until or improved:
-                random_state = {"cpu": torch.get_rng_state(), "cuda": None}
-                if device.type == "cuda":
-                    random_state["cuda"] = torch.cuda.get_rng_state(device)
-                random_states = [None] * world_size
-                if world_size > 1:
-                    dist.all_gather_object(random_states, random_state)
-                else:
-                    random_states[0] = random_state
-                if rank == 0:
-                    atomic_save({
-                        "model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                        "scaler": scaler.state_dict(), "config": vars(config),
-                        "data_metadata": data_metadata, "step": step, "epoch": epoch,
-                        "batches_seen": batches_seen, "skipped_updates": skipped_updates,
-                        "best_validation_loss": best_validation_loss, "random_states": random_states,
-                    }, output_dir / "latest.pt")
-                    if improved:
-                        atomic_save({
-                            "model": model.state_dict(), "model_arguments": config.model_arguments(),
-                            "step": step, "validation_loss": validation_loss,
-                        }, output_dir / "best_model.pt")
-                if world_size > 1:
-                    dist.barrier()
+                save_checkpoint(save_best=improved, validation_loss=validation_loss)
+
+        if stopped_for_time:
+            # Also saves the cursor/RNG if an FP16 overflow consumed a batch
+            # without advancing the successful-update counter.
+            save_checkpoint()
+            write_metrics({"event": "session_stop", "step": step,
+                           "tokens_trained": step * tokens_per_update})
+            if rank == 0:
+                print("Session time budget reached; full checkpoint saved.", flush=True)
 
         if rank == 0:
             print(f"Stopped at successful update {step}. Latest checkpoint: {output_dir / 'latest.pt'}", flush=True)
@@ -369,8 +449,22 @@ def train(config, resume=None, stop_after=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--config", choices=("pilot", "pretrain"), default="pilot",
+                        help="Keep the original TinyStories pilot or select the new 5B-token run.")
+    parser.add_argument("--data-dir", help="Prepared data folder; may be read-only Kaggle input.")
+    parser.add_argument("--output-dir", help="Writable run folder for checkpoints and metrics.")
+    parser.add_argument("--session-hours", type=float,
+                        help="Total session budget in hours, including the final save margin.")
+    parser.add_argument("--save-margin-minutes", type=float, default=20.0,
+                        help="Reserve this much of the session budget for saving; default 20.")
     parser.add_argument("--resume", help="Path to a full latest.pt training checkpoint.")
     parser.add_argument("--stop-after", type=int,
                         help="Stop at this total successful-update count; keep the configured LR schedule.")
     arguments = parser.parse_args()
-    train(Config(), resume=arguments.resume, stop_after=arguments.stop_after)
+    config = PretrainConfig() if arguments.config == "pretrain" else Config()
+    if arguments.data_dir:
+        config.data_dir = arguments.data_dir
+    if arguments.output_dir:
+        config.output_dir = arguments.output_dir
+    train(config, resume=arguments.resume, stop_after=arguments.stop_after,
+          session_hours=arguments.session_hours, save_margin_minutes=arguments.save_margin_minutes)
