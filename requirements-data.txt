@@ -1,0 +1,6 @@
+# Additional dependencies for python -m data.prepare_data.
+-r requirements.txt
+datasets
+transformers
+huggingface_hub
+tqdm

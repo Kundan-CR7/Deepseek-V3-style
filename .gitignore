@@ -1,0 +1,35 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Local editor and operating-system files
+.DS_Store
+.kilo/
+.idea/
+
+# Local credentials
+.env
+.env.*
+!.env.example
+kaggle.json
+.kaggle/
+
+# Prepared data, tokenizer copies, and training outputs
+/data/tinystories_gpt2/
+/runs/
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Transfer archives
+*.zip
+*.tar
+*.tar.gz
