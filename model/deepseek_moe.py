@@ -74,31 +74,36 @@ class DeepSeekMoE(nn.Module):
         for expert in self.shared_experts:
             shared_output += expert(x_flat).float()
             
-        #Process only the tokens assigned to each routed expert.
+        # Group all token/expert assignments ONCE, instead of calling
+        # torch.where separately for every expert (a CUDA synchronization).
+        # Flattened assignment j belongs to token j // top_k.
+        all_selected_experts = expert_indices.reshape(-1)  # [N*top_k]
+        assignment_order = torch.argsort(all_selected_experts, stable=True)
+        sorted_token_indices = assignment_order // self.top_k
+        sorted_inputs = x_flat.index_select(0, sorted_token_indices)
+        sorted_weights = routing_weights.reshape(-1).index_select(0, assignment_order)
+
+        # counts[e] = number of assignments to expert e, including zero.
+        # A fixed-size scatter avoids the dynamic output size of bincount.
+        expert_counts = torch.zeros(
+            self.n_routed_experts, device=x.device, dtype=torch.int64
+        ).scatter_add_(0, all_selected_experts, torch.ones_like(all_selected_experts))
+
+        # ONE CPU/GPU synchronization per MoE call. Python needs these small
+        # counts to take a contiguous slice for each expert. No tokens are dropped.
+        tokens_per_expert = expert_counts.tolist()
+        start = 0
         for expert_id, expert in enumerate(self.routed_experts):
-            selected_for_expert = expert_indices == expert_id   #[N, top_k]
-            
-            #Two index vectors, each with one entry per assigned token:
-            #token_indices identifies its position in the top_k list
-            token_indices, selection_positions = torch.where(
-                selected_for_expert
-            )
-            
-            if(token_indices.numel() == 0):
-                continue    #This expert has no assigned tokens in this call
-            
-            #gather those tokens which will be attended by this expert.
-            #[N,d] -> [Number_of_assigned_tokens,d]
-            expert_input = x_flat.index_select(
-                dim=0,
-                index=token_indices
-            )
+            count = tokens_per_expert[expert_id]
+            if count == 0:
+                continue  # Preserve unused-expert gradients as None for DDP/AdamW.
+            end = start + count
+            token_indices = sorted_token_indices[start:end]
+            expert_input = sorted_inputs[start:end]
             
             expert_output = expert(expert_input)
             
-            expert_weights = routing_weights[
-                token_indices, selection_positions
-            ]
+            expert_weights = sorted_weights[start:end]
             
             #[number_of_assigned_tokens,1]
             expert_weights = expert_weights.unsqueeze(-1)
@@ -112,19 +117,13 @@ class DeepSeekMoE(nn.Module):
                 index=token_indices, 
                 source=weighted_output
             )
+            start = end
             
         routed_output = routed_output * self.route_scale
         
         output = shared_output + routed_output
         output = output.reshape(B, T, self.d)
         output = output.to(x.dtype)
-        
-        #Count token/expert assignments, including zero-count experts
-        all_selected_experts = expert_indices.reshape(-1)    # [N,top_k] -> [N*top_k]
-        expert_counts = torch.bincount(
-            all_selected_experts, 
-            minlength=self.n_routed_experts
-        )
         
         #Restore sequence boundaries for the later sequence-balancing loss
         affinity_scores = affinity_scores.reshape(
@@ -134,4 +133,3 @@ class DeepSeekMoE(nn.Module):
         #Bias updates happen after a training step, outside forward
         # The transformer block will add the residual connection once
         return output, affinity_scores, expert_counts
-        

@@ -140,12 +140,15 @@ class LatentAttentionWithRope(nn.Module):
             dim=-1
         )
         
-        # [B,T,d_c+d_h_rope] -> [B,1,T,d_c+d_h_rope]. (all heads share these key features)
-        attention_keys = attention_keys.unsqueeze(1)
+        # [B,T,d_c+d_h_rope] -> [B,n_h,T,d_c+d_h_rope].
+        # expand creates a VIEW: every head still reads the SAME compressed keys.
+        # Matching head counts lets SDPA consider kernels that reject implicit
+        # head broadcasting. The actual backend depends on the GPU and PyTorch.
+        attention_keys = attention_keys.unsqueeze(1).expand(-1, self.n_h, -1, -1)
         
         #Attention mixes compressed KV vectors as it values so These are also shared across heads.  Ah @ c_kv @ W_UV so we share across heads
-        # [B,T,d_c] -> [B,1,T,d_c].
-        attention_values = c_kv.unsqueeze(1)
+        # [B,T,d_c] -> [B,n_h,T,d_c], also a shared view, not copied KV vectors.
+        attention_values = c_kv.unsqueeze(1).expand(-1, self.n_h, -1, -1)
         
         # Result: latent_output [B,n_h,T,d_c].
         latent_output = F.scaled_dot_product_attention(
@@ -181,4 +184,4 @@ class LatentAttentionWithRope(nn.Module):
         # [B,T,n_h*d_h] @ [n_h*d_h,d] -> [B,T,d].
         output = concatenated_heads @ self.W_O
         
-        return output 
+        return output
